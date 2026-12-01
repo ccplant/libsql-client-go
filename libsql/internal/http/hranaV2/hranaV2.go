@@ -13,6 +13,7 @@ import (
 	net_url "net/url"
 	"runtime/debug"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/tursodatabase/libsql-client-go/sqliteparserutils"
@@ -22,6 +23,8 @@ import (
 )
 
 var commitHash string
+
+const closeStreamTimeout = 5 * time.Second
 
 func init() {
 	if info, ok := debug.ReadBuildInfo(); ok {
@@ -39,7 +42,14 @@ func init() {
 }
 
 func Connect(url, jwt, host string, schemaDb bool, encryptionKey string, requestHeaders map[string]string) driver.Conn {
-	return &hranaV2Conn{url, jwt, host, schemaDb, encryptionKey, requestHeaders, "", false, 0}
+	return &hranaV2Conn{
+		url:                 url,
+		jwt:                 jwt,
+		host:                host,
+		schemaDb:            schemaDb,
+		remoteEncryptionKey: encryptionKey,
+		requestHeaders:      requestHeaders,
+	}
 }
 
 type hranaV2Stmt struct {
@@ -126,14 +136,9 @@ func (h *hranaV2Conn) PrepareContext(ctx context.Context, query string) (driver.
 }
 
 func (h *hranaV2Conn) Close() error {
-	if h.baton != "" {
-		go func(baton, url, jwt, host, encryptionKey string, requestHeaders map[string]string) {
-			msg := hrana.PipelineRequest{Baton: baton}
-			msg.Add(hrana.CloseStream())
-			_, _, _ = sendPipelineRequest(context.Background(), &msg, url, jwt, host, encryptionKey, requestHeaders)
-		}(h.baton, h.url, h.jwt, h.host, h.remoteEncryptionKey, h.requestHeaders)
-	}
-	return nil
+	ctx, cancel := context.WithTimeout(context.Background(), closeStreamTimeout)
+	defer cancel()
+	return h.closeStream(ctx)
 }
 
 func (h *hranaV2Conn) Begin() (driver.Tx, error) {
@@ -406,7 +411,7 @@ func (h *hranaV2Conn) executeInChunks(ctx context.Context, query string, wantRow
 		}
 		res, err := h.executeMsg(ctx, msg)
 		if err != nil {
-			h.closeStream()
+			_ = h.closeStream(ctx)
 			return nil, fmt.Errorf("failed to execute SQL:\n%w", err)
 		}
 		result.Baton = res.Baton
@@ -419,7 +424,7 @@ func (h *hranaV2Conn) executeInChunks(ctx context.Context, query string, wantRow
 	}
 	_, err = h.executeSingleStmt(ctx, "COMMIT", false)
 	if err != nil {
-		h.closeStream()
+		_ = h.closeStream(ctx)
 		return nil, err
 	}
 	return result, nil
@@ -613,21 +618,22 @@ func (h *hranaV2Conn) QueryContext(ctx context.Context, query string, args []dri
 	}
 }
 
-func (h *hranaV2Conn) closeStream() {
-	if h.baton != "" {
-		go func(baton, url, jwt, host, encryptionKey string, requestHeaders map[string]string) {
-			msg := hrana.PipelineRequest{Baton: baton}
-			msg.Add(hrana.CloseStream())
-			_, _, _ = sendPipelineRequest(context.Background(), &msg, url, jwt, host, encryptionKey, requestHeaders)
-		}(h.baton, h.url, h.jwt, h.host, h.remoteEncryptionKey, h.requestHeaders)
-		h.baton = ""
+func (h *hranaV2Conn) closeStream(ctx context.Context) error {
+	if h.baton == "" {
+		return nil
 	}
+	baton := h.baton
+	h.baton = ""
+	msg := hrana.PipelineRequest{Baton: baton}
+	msg.Add(hrana.CloseStream())
+	_, _, err := sendPipelineRequest(ctx, &msg, h.url, h.jwt, h.host, h.remoteEncryptionKey, h.requestHeaders)
+	return err
 }
 
 func (h *hranaV2Conn) ResetSession(ctx context.Context) error {
 	if h.closeOnReset {
-		h.closeStream()
 		h.closeOnReset = false
+		return h.closeStream(ctx)
 	}
 	return nil
 }

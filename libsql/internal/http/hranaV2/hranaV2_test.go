@@ -32,6 +32,7 @@ type fakeHranaServer struct {
 	lost       map[string]bool
 	lostStatus int
 	lostBody   string
+	closeGate  <-chan struct{}
 }
 
 func (s *fakeHranaServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -48,6 +49,15 @@ func (s *fakeHranaServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err := json.Unmarshal(body, &req); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
+	}
+	for _, q := range req.Requests {
+		if q.Type == "close" && s.closeGate != nil {
+			select {
+			case <-s.closeGate:
+			case <-r.Context().Done():
+				return
+			}
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -133,16 +143,11 @@ func query(t *testing.T, db *sql.DB, q string) {
 	}
 }
 
-// Closes run in a goroutine, so give them time to land before reading the calls.
-func settle() { time.Sleep(100 * time.Millisecond) }
-
 func TestPooledConnectionReusesStreamAcrossQueries(t *testing.T) {
 	fake, db := openFake(t)
 	for i := 0; i < 10; i++ {
 		query(t, db, "SELECT 1")
 	}
-	settle()
-
 	calls := fake.snapshot()
 	if len(calls) != 10 {
 		t.Fatalf("10 queries sent %d requests, want 10: %+v", len(calls), calls)
@@ -172,8 +177,6 @@ func TestStreamThatRanATransactionIsClosedBeforeReuse(t *testing.T) {
 	}
 	query(t, db, "SELECT 1")
 	query(t, db, "SELECT 1")
-	settle()
-
 	got := fmt.Sprint(splitCloses(fake.snapshot()))
 	want := "[{ execute } {stream-1 execute } {stream-1 execute } { execute } {stream-2 execute }] [{stream-1 close }]"
 	if got != want {
@@ -187,8 +190,6 @@ func TestStreamThatChangedSessionSettingsIsClosedBeforeReuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	query(t, db, "SELECT 1")
-	settle()
-
 	got := fmt.Sprint(splitCloses(fake.snapshot()))
 	want := "[{ execute } { execute }] [{stream-1 close }]"
 	if got != want {
@@ -205,8 +206,6 @@ func TestStreamOfAFailedRequestIsClosedBeforeReuse(t *testing.T) {
 		t.Fatal("query on a dropped connection succeeded")
 	}
 	query(t, db, "SELECT 1")
-	settle()
-
 	got := fmt.Sprint(splitCloses(fake.snapshot()))
 	want := "[{ execute } {stream-1 dropped } { execute }] [{stream-1 close }]"
 	if got != want {
@@ -232,8 +231,6 @@ func TestLostStreamRetriesOnANewStream(t *testing.T) {
 			fake.mu.Unlock()
 
 			query(t, db, "SELECT 1")
-			settle()
-
 			got := fmt.Sprint(fake.snapshot())
 			want := "[{ execute } {stream-1 execute } { execute }]"
 			if got != want {
@@ -256,11 +253,62 @@ func TestNotFoundForAnotherReasonIsNotRetried(t *testing.T) {
 		defer rows.Close()
 		t.Fatal("query on a missing database succeeded")
 	}
-	settle()
-
 	got := fmt.Sprint(fake.snapshot())
 	want := "[{ execute } {stream-1 execute }]"
 	if got != want {
 		t.Fatalf("requests = %s, want %s", got, want)
+	}
+}
+
+func TestUnsafeStreamCloseCompletesBeforeConnectionReuse(t *testing.T) {
+	fake, db := openFake(t)
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	closeGate := make(chan struct{})
+	fake.closeGate = closeGate
+	done := make(chan error, 1)
+	go func() {
+		_, err := db.Exec("SELECT 1")
+		done <- err
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	if got := fmt.Sprint(fake.snapshot()); got != "[{ execute } {stream-1 execute }]" {
+		t.Fatalf("request escaped before close completed: %s", got)
+	}
+	close(closeGate)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(fake.snapshot()); got != "[{ execute } {stream-1 execute } {stream-1 close } { execute }]" {
+		t.Fatalf("requests = %s", got)
+	}
+}
+
+func TestUnsafeStreamCloseHonorsReuseContext(t *testing.T) {
+	fake, db := openFake(t)
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	closeGate := make(chan struct{})
+	fake.closeGate = closeGate
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := db.ExecContext(ctx, "SELECT 1"); err == nil {
+		t.Fatal("reuse succeeded while close was blocked")
+	}
+	if got := fmt.Sprint(fake.snapshot()); got != "[{ execute } {stream-1 execute }]" {
+		t.Fatalf("request escaped after close timeout: %s", got)
 	}
 }
